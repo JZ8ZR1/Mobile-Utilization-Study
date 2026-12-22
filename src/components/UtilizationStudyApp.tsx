@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { User } from "@supabase/supabase-js";
 import {
   Activity,
   Check,
@@ -62,6 +63,18 @@ import {
   formatShortDuration,
 } from "@/lib/study-utils";
 import { exportStudyToExcel } from "@/lib/excel-export";
+import {
+  deleteCloudStudy,
+  fetchCloudReasons,
+  fetchCloudStudies,
+  getSupabaseClient,
+  upsertCloudReasons,
+  upsertCloudStudy,
+} from "@/lib/supabase";
+import {
+  CloudSyncControl,
+  type SyncState,
+} from "@/components/CloudSyncControl";
 
 const STORAGE_ACTIVE_KEY = "utiltrack_active_study_v1";
 const STORAGE_HISTORY_KEY = "utiltrack_history_v1";
@@ -99,7 +112,28 @@ export function UtilizationStudyApp() {
 
   // End study confirmation dialog
   const [confirmEndOpen, setConfirmEndOpen] = useState(false);
-  const [reasonPromptError, setReasonPromptError] = useState(false);
+  const [pendingEventId, setPendingEventId] = useState<string | null>(null);
+  const [pendingNote, setPendingNote] = useState("");
+
+  // Cloud sync state
+  const [user, setUser] = useState<User | null>(null);
+  const [syncState, setSyncState] = useState<SyncState>("idle");
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const historyRef = useRef<Study[]>(history);
+  const activeStudyRef = useRef<Study | null>(activeStudy);
+  const reasonsRef = useRef<StopReason[]>(reasons);
+
+  useEffect(() => {
+    historyRef.current = history;
+  }, [history]);
+
+  useEffect(() => {
+    activeStudyRef.current = activeStudy;
+  }, [activeStudy]);
+
+  useEffect(() => {
+    reasonsRef.current = reasons;
+  }, [reasons]);
 
   // Load persisted state from localStorage
   useEffect(() => {
@@ -171,15 +205,154 @@ export function UtilizationStudyApp() {
     return () => clearInterval(interval);
   }, [activeStudy]);
 
+  const performFullSync = useCallback(async (currentUser: User) => {
+    setSyncState("syncing");
+    setSyncError(null);
+    try {
+      const [cloudStudies, cloudReasons] = await Promise.all([
+        fetchCloudStudies(currentUser.id),
+        fetchCloudReasons(currentUser.id),
+      ]);
+
+      // Merge local history + activeStudy with cloudStudies
+      const mergedMap = new Map<string, Study>();
+      for (const s of cloudStudies) {
+        mergedMap.set(s.id, s);
+      }
+
+      const localCandidates = [
+        ...historyRef.current,
+        ...(activeStudyRef.current ? [activeStudyRef.current] : []),
+      ];
+
+      const toUpload: Study[] = [];
+      for (const local of localCandidates) {
+        const remote = mergedMap.get(local.id);
+        if (!remote) {
+          mergedMap.set(local.id, local);
+          toUpload.push(local);
+        } else {
+          const localWins =
+            (local.status === "completed" && remote.status !== "completed") ||
+            local.events.length > remote.events.length ||
+            (local.endedAt ?? 0) > (remote.endedAt ?? 0);
+          if (localWins) {
+            mergedMap.set(local.id, local);
+            toUpload.push(local);
+          }
+        }
+      }
+
+      await Promise.all(
+        toUpload.map((s) => upsertCloudStudy(currentUser.id, s))
+      );
+
+      const mergedHistory = Array.from(mergedMap.values()).sort(
+        (a, b) => b.startedAt - a.startedAt
+      );
+      setHistory(mergedHistory);
+
+      if (cloudReasons && cloudReasons.length > 0) {
+        setReasons(cloudReasons);
+      } else if (reasonsRef.current.length > 0) {
+        await upsertCloudReasons(currentUser.id, reasonsRef.current);
+      }
+
+      setSyncState("synced");
+    } catch (err) {
+      setSyncState("error");
+      setSyncError(
+        err instanceof Error ? err.message : "Failed to sync with cloud."
+      );
+    }
+  }, []);
+
+  // Subscribe to Supabase auth session
+  useEffect(() => {
+    const client = getSupabaseClient();
+    if (!client) return;
+
+    client.auth.getSession().then(({ data }) => {
+      const sessionUser = data.session?.user ?? null;
+      setUser(sessionUser);
+      if (sessionUser) {
+        void performFullSync(sessionUser);
+      }
+    });
+
+    const { data: sub } = client.auth.onAuthStateChange((_event, session) => {
+      const sessionUser = session?.user ?? null;
+      setUser(sessionUser);
+      if (sessionUser) {
+        void performFullSync(sessionUser);
+      } else {
+        setSyncState("idle");
+        setSyncError(null);
+      }
+    });
+
+    return () => {
+      sub.subscription.unsubscribe();
+    };
+  }, [performFullSync]);
+
+  // Auto-sync active study changes to cloud (debounced)
+  useEffect(() => {
+    if (!hydrated || !user || !activeStudy) return;
+    const timer = setTimeout(() => {
+      setSyncState("syncing");
+      upsertCloudStudy(user.id, activeStudy)
+        .then(() => {
+          setSyncState("synced");
+          setSyncError(null);
+        })
+        .catch((err) => {
+          setSyncState("error");
+          setSyncError(
+            err instanceof Error ? err.message : "Failed to sync study."
+          );
+        });
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [activeStudy, hydrated, user]);
+
+  // Auto-sync custom reasons to cloud (debounced)
+  useEffect(() => {
+    if (!hydrated || !user || reasons.length === 0) return;
+    const timer = setTimeout(() => {
+      void upsertCloudReasons(user.id, reasons).catch(() => {});
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [reasons, hydrated, user]);
+
   const stats = useMemo(() => {
     if (!activeStudy) return null;
     return computeStudyStats(activeStudy, now, reasons);
   }, [activeStudy, now, reasons]);
 
-  const activeStopDurationMs = useMemo(() => {
-    if (!activeStudy?.activeStop) return 0;
-    return Math.max(0, now - activeStudy.activeStop.startedAt);
-  }, [activeStudy, now]);
+  const currentIntervalStart = useMemo(() => {
+    if (!activeStudy) return 0;
+    if (activeStudy.events.length === 0) return activeStudy.startedAt;
+    return activeStudy.events[activeStudy.events.length - 1].endedAt;
+  }, [activeStudy]);
+
+  const currentIntervalMs = useMemo(() => {
+    if (!activeStudy || activeStudy.status !== "running") return 0;
+    return Math.max(0, now - currentIntervalStart);
+  }, [activeStudy, now, currentIntervalStart]);
+
+  const pendingEvent = useMemo(() => {
+    if (!activeStudy) return null;
+    if (pendingEventId) {
+      const found = activeStudy.events.find((e) => e.id === pendingEventId);
+      if (found) return found;
+    }
+    return (
+      [...activeStudy.events]
+        .reverse()
+        .find((e) => e.reasonId === "unassigned") ?? null
+    );
+  }, [activeStudy, pendingEventId]);
 
   function handleStartStudy(e: React.FormEvent) {
     e.preventDefault();
@@ -198,6 +371,8 @@ export function UtilizationStudyApp() {
       activeStop: null,
     };
     setNow(ts);
+    setPendingEventId(null);
+    setPendingNote("");
     setActiveStudy(newStudy);
     setStudyName("");
     setStudyArea("");
@@ -205,73 +380,29 @@ export function UtilizationStudyApp() {
   }
 
   function handleTriggerStop() {
-    if (!activeStudy || activeStudy.status !== "running" || activeStudy.activeStop) {
+    if (!activeStudy || activeStudy.status !== "running") {
       return;
     }
     const ts = Date.now();
-    setNow(ts);
-    setReasonPromptError(false);
-    setActiveStudy({
-      ...activeStudy,
-      activeStop: {
-        startedAt: ts,
-        reasonId: null,
-        note: "",
-      },
-    });
-  }
+    const intervalStart =
+      activeStudy.events.length > 0
+        ? activeStudy.events[activeStudy.events.length - 1].endedAt
+        : activeStudy.startedAt;
 
-  function handleSelectActiveReason(reasonId: string) {
-    if (!activeStudy?.activeStop) return;
-    setReasonPromptError(false);
-    setActiveStudy({
-      ...activeStudy,
-      activeStop: {
-        ...activeStudy.activeStop,
-        reasonId,
-      },
-    });
-  }
-
-  function handleUpdateActiveNote(note: string) {
-    if (!activeStudy?.activeStop) return;
-    setActiveStudy({
-      ...activeStudy,
-      activeStop: {
-        ...activeStudy.activeStop,
-        note,
-      },
-    });
-  }
-
-  function handleResumeRunning() {
-    if (!activeStudy?.activeStop) return;
-    const { startedAt, reasonId, note } = activeStudy.activeStop;
-    if (!reasonId) {
-      setReasonPromptError(true);
-      return;
-    }
-    const reason = reasons.find((r) => r.id === reasonId) ?? {
-      id: reasonId,
-      label: "Other",
-      category: "other" as ReasonCategory,
-      color: "#71717a",
-    };
-    const endedAt = Date.now();
     const newEvent: StopEvent = {
       id: createId(),
       sequence: activeStudy.events.length + 1,
-      reasonId: reason.id,
-      reasonLabel: reason.label,
-      category: reason.category,
-      startedAt,
-      endedAt,
-      durationMs: Math.max(0, endedAt - startedAt),
-      note: note.trim() || undefined,
+      reasonId: "unassigned",
+      reasonLabel: "Unassigned",
+      category: "other",
+      startedAt: intervalStart,
+      endedAt: ts,
+      durationMs: Math.max(0, ts - intervalStart),
     };
 
-    setNow(endedAt);
-    setReasonPromptError(false);
+    setNow(ts);
+    setPendingEventId(newEvent.id);
+    setPendingNote("");
     setActiveStudy({
       ...activeStudy,
       events: [...activeStudy.events, newEvent],
@@ -279,11 +410,36 @@ export function UtilizationStudyApp() {
     });
   }
 
-  function handleCancelActiveStop() {
-    if (!activeStudy?.activeStop) return;
-    setReasonPromptError(false);
+  function handleAssignPendingReason(reasonId: string) {
+    if (!activeStudy || !pendingEvent) return;
+    const reason = reasons.find((r) => r.id === reasonId) ?? {
+      id: reasonId,
+      label: "Other",
+      category: "other" as ReasonCategory,
+      color: "#71717a",
+    };
+
+    const updatedEvents = activeStudy.events.map((evt) =>
+      evt.id === pendingEvent.id
+        ? {
+            ...evt,
+            reasonId: reason.id,
+            reasonLabel: reason.label,
+            category: reason.category,
+            note: pendingNote.trim() || evt.note,
+          }
+        : evt
+    );
+
+    const nextUnassigned = [...updatedEvents]
+      .reverse()
+      .find((e) => e.reasonId === "unassigned");
+
+    setPendingEventId(nextUnassigned?.id ?? null);
+    setPendingNote("");
     setActiveStudy({
       ...activeStudy,
+      events: updatedEvents,
       activeStop: null,
     });
   }
@@ -291,43 +447,16 @@ export function UtilizationStudyApp() {
   function handleEndStudy() {
     if (!activeStudy) return;
     const ts = Date.now();
-    let finalEvents = [...activeStudy.events];
-
-    if (activeStudy.activeStop) {
-      const { startedAt, reasonId, note } = activeStudy.activeStop;
-      const reason =
-        reasons.find((r) => r.id === reasonId) ??
-        reasons.find((r) => r.id === "other") ?? {
-          id: "other",
-          label: "Other",
-          category: "other" as ReasonCategory,
-          color: "#71717a",
-        };
-      finalEvents = [
-        ...finalEvents,
-        {
-          id: createId(),
-          sequence: finalEvents.length + 1,
-          reasonId: reason.id,
-          reasonLabel: reason.label,
-          category: reason.category,
-          startedAt,
-          endedAt: ts,
-          durationMs: Math.max(0, ts - startedAt),
-          note: note.trim() || undefined,
-        },
-      ];
-    }
-
     const completed: Study = {
       ...activeStudy,
       endedAt: ts,
       status: "completed",
-      events: finalEvents,
       activeStop: null,
     };
 
     setNow(ts);
+    setPendingEventId(null);
+    setPendingNote("");
     setActiveStudy(completed);
     setHistory((prev) => [completed, ...prev.filter((s) => s.id !== completed.id)]);
     setConfirmEndOpen(false);
@@ -412,6 +541,9 @@ export function UtilizationStudyApp() {
     if (activeStudy?.id === id) {
       setActiveStudy(null);
     }
+    if (user) {
+      void deleteCloudStudy(user.id, id).catch(() => {});
+    }
   }
 
   if (!hydrated) {
@@ -442,6 +574,14 @@ export function UtilizationStudyApp() {
           </div>
 
           <div className="flex items-center gap-2">
+            <CloudSyncControl
+              user={user}
+              syncState={syncState}
+              syncError={syncError}
+              onSyncNow={() => {
+                if (user) void performFullSync(user);
+              }}
+            />
             {activeStudy && (
               <Button
                 size="sm"
@@ -727,8 +867,8 @@ export function UtilizationStudyApp() {
             <div className="space-y-4 lg:col-span-5">
               <Card
                 className={
-                  activeStudy.activeStop
-                    ? "border-rose-500/60 shadow-sm ring-1 ring-rose-500/20"
+                  pendingEvent
+                    ? "border-amber-500/60 shadow-sm ring-1 ring-amber-500/20"
                     : "shadow-sm"
                 }
               >
@@ -748,10 +888,6 @@ export function UtilizationStudyApp() {
                     </div>
                     {activeStudy.status === "completed" ? (
                       <Badge variant="secondary">Completed</Badge>
-                    ) : activeStudy.activeStop ? (
-                      <Badge className="bg-rose-600 text-white hover:bg-rose-600">
-                        STOPPED
-                      </Badge>
                     ) : (
                       <Badge className="bg-emerald-600 text-white hover:bg-emerald-600">
                         RUNNING
@@ -772,17 +908,17 @@ export function UtilizationStudyApp() {
                     <div className="mt-3 grid grid-cols-3 gap-2 border-t pt-3 text-center">
                       <div>
                         <div className="text-[11px] text-muted-foreground">
-                          Utilization
+                          Current Cycle
                         </div>
                         <div className="font-mono text-sm font-semibold text-emerald-700 dark:text-emerald-400">
-                          {(stats?.utilizationPct ?? 100).toFixed(1)}%
+                          {formatShortDuration(currentIntervalMs)}
                         </div>
                       </div>
                       <div>
                         <div className="text-[11px] text-muted-foreground">
-                          Stop Time
+                          Recorded
                         </div>
-                        <div className="font-mono text-sm font-semibold text-rose-600 dark:text-rose-400">
+                        <div className="font-mono text-sm font-semibold">
                           {formatShortDuration(stats?.totalStopMs ?? 0)}
                         </div>
                       </div>
@@ -797,8 +933,8 @@ export function UtilizationStudyApp() {
                     </div>
                   </div>
 
-                  {/* Primary Action Area */}
-                  {activeStudy.status === "running" && !activeStudy.activeStop && (
+                  {/* Primary Action Area — Continuous Mode */}
+                  {activeStudy.status === "running" && (
                     <div className="space-y-3">
                       <Button
                         type="button"
@@ -808,6 +944,56 @@ export function UtilizationStudyApp() {
                         <PauseCircle className="mr-2.5 h-7 w-7" />
                         TRIGGER STOP
                       </Button>
+
+                      {/* Inline Reason Picker for the just-recorded stop */}
+                      {pendingEvent && (
+                        <div className="space-y-3 rounded-xl border border-amber-300 bg-amber-50/70 p-3 dark:border-amber-800/60 dark:bg-amber-950/30">
+                          <div className="flex items-center justify-between gap-2">
+                            <div>
+                              <div className="text-xs font-semibold text-amber-900 dark:text-amber-200">
+                                Select reason for Stop #{pendingEvent.sequence}
+                              </div>
+                              <div className="text-[11px] text-amber-800/80 dark:text-amber-300/80">
+                                {formatClockTime(pendingEvent.startedAt)} →{" "}
+                                {formatClockTime(pendingEvent.endedAt)} (
+                                {formatShortDuration(pendingEvent.durationMs)})
+                              </div>
+                            </div>
+                            <Badge variant="outline" className="text-[10px]">
+                              Next cycle running
+                            </Badge>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            {reasons.map((reason) => (
+                              <button
+                                key={reason.id}
+                                type="button"
+                                onClick={() =>
+                                  handleAssignPendingReason(reason.id)
+                                }
+                                className="flex min-h-[48px] items-center gap-2 rounded-xl border border-border bg-background px-3 py-2 text-left text-sm font-medium transition-all active:scale-[0.98] hover:bg-muted/60"
+                              >
+                                <span
+                                  className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                  style={{ backgroundColor: reason.color }}
+                                />
+                                <span className="line-clamp-2 leading-tight">
+                                  {reason.label}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+
+                          <Input
+                            placeholder="Optional note before tapping a reason..."
+                            value={pendingNote}
+                            onChange={(e) => setPendingNote(e.target.value)}
+                            className="h-9 bg-background text-xs"
+                          />
+                        </div>
+                      )}
+
                       <div className="flex items-center justify-between pt-1">
                         <span className="text-xs text-muted-foreground">
                           Started {formatClockTime(activeStudy.startedAt)}
@@ -821,103 +1007,6 @@ export function UtilizationStudyApp() {
                         >
                           <Square className="mr-1.5 h-3 w-3 fill-current" />
                           End Study
-                        </Button>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Active Stop: Live Stop Timer + Reason Picker */}
-                  {activeStudy.status === "running" && activeStudy.activeStop && (
-                    <div className="space-y-4">
-                      <div className="flex items-center justify-between rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 dark:border-rose-900/60 dark:bg-rose-950/40">
-                        <div>
-                          <div className="text-[11px] font-medium uppercase tracking-wider text-rose-700 dark:text-rose-300">
-                            Stop Duration
-                          </div>
-                          <div className="text-xs text-rose-600/80 dark:text-rose-300/80">
-                            Stopped at{" "}
-                            {formatClockTime(activeStudy.activeStop.startedAt)}
-                          </div>
-                        </div>
-                        <div className="font-mono text-2xl font-bold tabular-nums text-rose-700 dark:text-rose-300">
-                          {formatDuration(activeStopDurationMs)}
-                        </div>
-                      </div>
-
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between">
-                          <Label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                            Select Stop Reason
-                          </Label>
-                          {reasonPromptError && (
-                            <span className="text-xs font-medium text-rose-600">
-                              Pick a reason to resume
-                            </span>
-                          )}
-                        </div>
-                        <div className="grid grid-cols-2 gap-2">
-                          {reasons.map((reason) => {
-                            const selected =
-                              activeStudy.activeStop?.reasonId === reason.id;
-                            return (
-                              <button
-                                key={reason.id}
-                                type="button"
-                                onClick={() =>
-                                  handleSelectActiveReason(reason.id)
-                                }
-                                className={`flex min-h-[52px] items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left text-sm font-medium transition-all active:scale-[0.98] ${
-                                  selected
-                                    ? "border-primary bg-primary text-primary-foreground shadow-xs"
-                                    : "border-border bg-background hover:bg-muted/60"
-                                }`}
-                              >
-                                <span className="flex min-w-0 items-center gap-2">
-                                  <span
-                                    className="h-2.5 w-2.5 shrink-0 rounded-full"
-                                    style={{
-                                      backgroundColor: selected
-                                        ? "currentColor"
-                                        : reason.color,
-                                    }}
-                                  />
-                                  <span className="line-clamp-2 leading-tight">
-                                    {reason.label}
-                                  </span>
-                                </span>
-                                {selected && (
-                                  <Check className="h-4 w-4 shrink-0" />
-                                )}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      <Input
-                        placeholder="Add note (optional)..."
-                        value={activeStudy.activeStop.note}
-                        onChange={(e) => handleUpdateActiveNote(e.target.value)}
-                        className="h-10"
-                      />
-
-                      <div className="flex gap-2">
-                        <Button
-                          type="button"
-                          onClick={handleResumeRunning}
-                          className="h-14 flex-1 rounded-xl bg-emerald-600 text-base font-bold text-white hover:bg-emerald-700"
-                        >
-                          <Play className="mr-2 h-5 w-5 fill-current" />
-                          RESUME RUNNING
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          onClick={handleCancelActiveStop}
-                          className="h-14 px-3.5 rounded-xl"
-                          title="Cancel accidental stop"
-                        >
-                          <X className="h-5 w-5" />
                         </Button>
                       </div>
                     </div>
