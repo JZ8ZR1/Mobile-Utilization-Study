@@ -46,3 +46,8 @@ create policy "Users can update their own reasons"
   on public.user_reasons for update
   using (auth.uid() = user_id)
   with check (auth.uid() = user_id);
+
+-- Newer Supabase projects don't grant table access automatically.
+-- Row Level Security above still limits each user to their own rows.
+grant select, insert, update, delete on public.studies to authenticated;
+grant select, insert, update on public.user_reasons to authenticated;

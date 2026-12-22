@@ -7,6 +7,8 @@ import type {
 } from "@/types/study";
 
 export const CATEGORY_LABELS: Record<ReasonCategory, string> = {
+  working: "Working Codes",
+  idle: "Idle Codes",
   unplanned: "Unplanned Downtime",
   planned: "Planned Downtime",
   delay: "Wait / Delay",
@@ -14,6 +16,12 @@ export const CATEGORY_LABELS: Record<ReasonCategory, string> = {
 };
 
 export const DEFAULT_REASONS: StopReason[] = [
+  {
+    id: "working-productive",
+    label: "Working / Productive",
+    category: "working",
+    color: "#16a34a",
+  },
   {
     id: "mechanical-jam",
     label: "Mechanical / Jam",
@@ -132,18 +140,19 @@ export function computeStudyStats(
   const endRef = study.endedAt ?? now;
   const totalStudyMs = Math.max(0, endRef - study.startedAt);
 
-  const completedStopMs = study.events.reduce(
+  const totalRecordedMs = study.events.reduce(
     (sum, evt) => sum + evt.durationMs,
     0
   );
-  const activeStopMs = study.activeStop
-    ? Math.max(0, endRef - study.activeStop.startedAt)
-    : 0;
+  const workingMs = study.events
+    .filter((evt) => evt.category === "working")
+    .reduce((sum, evt) => sum + evt.durationMs, 0);
+  const nonWorkingMs = Math.max(0, totalRecordedMs - workingMs);
 
-  const totalStopMs = completedStopMs + activeStopMs;
-  const totalRunMs = Math.max(0, totalStudyMs - totalStopMs);
+  const totalRunMs = workingMs;
+  const totalStopMs = nonWorkingMs;
   const utilizationPct =
-    totalStudyMs > 0 ? (totalRunMs / totalStudyMs) * 100 : 100;
+    totalRecordedMs > 0 ? (workingMs / totalRecordedMs) * 100 : 0;
 
   const reasonColorMap = new Map(reasons.map((r) => [r.id, r.color]));
   const grouped = new Map<
@@ -180,7 +189,7 @@ export function computeStudyStats(
       const minMs = count > 0 ? Math.min(...group.durations) : 0;
       const maxMs = count > 0 ? Math.max(...group.durations) : 0;
       const pctOfStopTime =
-        completedStopMs > 0 ? (totalMs / completedStopMs) * 100 : 0;
+        totalRecordedMs > 0 ? (totalMs / totalRecordedMs) * 100 : 0;
       const pctOfStudyTime =
         totalStudyMs > 0 ? (totalMs / totalStudyMs) * 100 : 0;
 

@@ -1,4 +1,10 @@
-export type ReasonCategory = "unplanned" | "planned" | "delay" | "other";
+export type ReasonCategory =
+  | "working"
+  | "idle"
+  | "unplanned"
+  | "planned"
+  | "delay"
+  | "other";
 
 export interface StopReason {
   id: string;

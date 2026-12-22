@@ -716,6 +716,8 @@ export function UtilizationStudyApp() {
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
+                          <SelectItem value="working">Working Codes</SelectItem>
+                          <SelectItem value="idle">Idle Codes</SelectItem>
                           <SelectItem value="unplanned">
                             Unplanned Downtime
                           </SelectItem>
@@ -1296,6 +1298,8 @@ export function UtilizationStudyApp() {
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
+                            <SelectItem value="working">Working Codes</SelectItem>
+                            <SelectItem value="idle">Idle Codes</SelectItem>
                             <SelectItem value="unplanned">
                               Unplanned Downtime
                             </SelectItem>
